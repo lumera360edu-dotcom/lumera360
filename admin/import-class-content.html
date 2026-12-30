@@ -1,0 +1,43 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lumera 360 · Protected content import</title><link rel="stylesheet" href="admin.css"><script src="config.js"></script>
+<style>body{font-family:system-ui,sans-serif;background:#eef3f7;color:#163044;margin:0}main{max-width:760px;margin:auto;padding:24px}section{background:white;border:1px solid #d3dfe7;border-radius:14px;padding:22px;margin:16px 0}label,input,button{display:block;margin:10px 0;font:inherit}input,button{padding:10px;border:1px solid #bacad6;border-radius:8px}button{background:#087d88;color:white;cursor:pointer}button:disabled{opacity:.5;cursor:default}.warning{color:#9b2839}#log{white-space:pre-wrap;overflow-wrap:anywhere}progress{width:100%}</style>
+<body><main><h1>Import protected learning content</h1><p>One-time setup for the common Lumera 360 Firebase project. Sign in with your new verified administrator account.</p><p><a href="index.html">← Back to Admin Studio</a></p><section id="signin"><form id="login"><label>Admin email<input id="email" type="email" required autocomplete="username"></label><label>Password<input id="password" type="password" required autocomplete="current-password"></label><button>Sign in</button></form><button id="google">Sign in with Google</button></section><section id="importBox" hidden><p id="identity"></p><button id="logout">Sign out</button><h2>Private package</h2><p>Select the extracted <b>Lumera_360_v22.3_Class_Content.json</b> file from your private content ZIP. Never upload this JSON file to GitHub or public hosting.</p><input id="file" type="file" accept=".json,application/json"><p class="warning">This writes lesson resources to your Firebase project. Make sure you have installed the v22.3 class-lock rules and selected the correct project.</p><button id="upload" disabled>Import protected content</button><progress id="progress" value="0" max="1"></progress></section><section><p id="log" role="status" aria-live="polite">Checking configuration…</p></section></main>
+<script type="module">
+import {initializeApp} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js';
+import * as A from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js';
+import * as D from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js';
+const $=s=>document.querySelector(s),log=t=>$('#log').textContent=t;
+const cfg=window.FIREBASE_CONFIG;if(!cfg||cfg.projectId!=='lumera-360-new')throw Error('Wrong Firebase project.');
+const app=initializeApp(cfg),auth=A.getAuth(app),db=D.getFirestore(app);
+let actor=null,packageData=null,busy=false,seq=0;
+$('#login').onsubmit=async e=>{e.preventDefault();try{await A.signInWithEmailAndPassword(auth,$('#email').value,$('#password').value);$('#password').value=''}catch(e){log(e.message)}};
+$('#google').onclick=()=>A.signInWithPopup(auth,new A.GoogleAuthProvider()).catch(e=>log(e.message));
+$('#logout').onclick=()=>{if(!busy)A.signOut(auth)};
+A.onAuthStateChanged(auth,async u=>{let n=++seq;actor=null;$('#signin').hidden=!!u;$('#importBox').hidden=true;$('#upload').disabled=true;if(!u)return log('Sign in with your new administrator account.');try{await A.reload(u);await u.getIdToken(true);if(!u.emailVerified||!(await D.getDocFromServer(D.doc(db,'admins',u.uid))).exists())throw Error('Verified admin access required.');if(n!==seq)return;actor=u;$('#importBox').hidden=false;$('#identity').textContent=u.email+' · '+cfg.projectId;$('#upload').disabled=!packageData;log('Select the private class content file.')}catch(e){log(e.message);$('#signin').hidden=false;await A.signOut(auth)}});
+function validate(data){
+ if(data?.format!=='lumera-class-content'||data.release!=='22.3'||!Array.isArray(data.documents)||data.documents.length<3||data.documents.length>1000)throw Error('Not a valid Lumera v22.3 class content package.');
+ const grades=['9','10','11','12'];
+ const seen=new Set(),groups=new Map(),validSubjects=['chemistry','mathematics','physics'];
+ for(const x of data.documents){
+  if(!validSubjects.includes(x.subject)||!grades.includes(x.grade)||!/^[a-z0-9-]{1,100}$/.test(x.id)||seen.has(x.subject+'/'+x.grade+'/'+x.id))throw Error('Invalid or duplicate resource ID.');
+  seen.add(x.subject+'/'+x.grade+'/'+x.id);const d=x.data;
+  if(d?.release!=='22.3'||!Number.isInteger(d.parts)||d.parts<1||d.parts>100||!Number.isInteger(d.index)||d.index<0||d.index>=d.parts||!x.id.endsWith('-'+d.index)||typeof d.payload!=='string'||new TextEncoder().encode(JSON.stringify(d)).length>850000)throw Error('Invalid content fragment.');
+  const k=x.subject+'/'+x.grade+'/'+x.id.slice(0,x.id.lastIndexOf('-'));const a=groups.get(k)||[];a.push(d);groups.set(k,a);
+ }
+ for(const a of groups.values()){a.sort((x,y)=>x.index-y.index);if(a.length!==a[0].parts||a.some((x,i)=>x.index!==i||x.parts!==a.length))throw Error('Incomplete resource.');JSON.parse(a.map(x=>x.payload).join(''))}
+ for(const s of validSubjects)for(const g of grades)if(!groups.has(s+'/'+g+'/core'))throw Error('Class core missing: '+s+'/'+g);
+ for(const [g,n] of Object.entries({'9':8,'10':7,'11':9,'12':10}))for(let i=0;i<n;i++)if(!groups.has('chemistry/'+g+'/lesson-'+g+'-'+i))throw Error('Lesson missing: '+g+'/'+i);
+ return data;
+}
+$('#file').onchange=async e=>{packageData=null;$('#upload').disabled=true;try{const f=e.target.files[0];if(!f||f.size>100000000)throw Error('Select the extracted Lumera_360_v22.3_Class_Content.json (under 100 MB).');packageData=validate(JSON.parse(await f.text()));log('Validated '+packageData.documents.length+' resource fragments. No student profiles or live publication records will be changed.');$('#upload').disabled=!actor}catch(e){log(e.message)}};
+$('#upload').onclick=async()=>{
+ if(busy||!actor||!packageData||!confirm('Import private learning resources into '+cfg.projectId+'? Class-specific resource fragments with matching IDs will be replaced. Existing student profiles and payment records will not be changed.'))return;
+ busy=true;$('#upload').disabled=true;$('#logout').disabled=true;$('#file').disabled=true;
+ const uid=actor.uid,n=seq;
+ // Non-header chunks first; header fragments become readable after their resource parts.
+ const docs=[...packageData.documents].sort((a,b)=>Number(a.data.index===0)-Number(b.data.index===0));
+ const progress=$('#progress');progress.max=docs.length;progress.value=0;
+ try{for(let i=0;i<docs.length;i+=8){if(n!==seq||auth.currentUser?.uid!==uid)throw Error('Admin session changed.');const batch=D.writeBatch(db);for(const x of docs.slice(i,i+8))batch.set(D.doc(db,'subjects',x.subject,'classes',x.grade,'resources',x.id),x.data);await batch.commit();progress.value=Math.min(i+8,docs.length);log('Imported '+progress.value+' of '+docs.length+' fragments…')}
+  log('Import complete: '+docs.length+' fragments saved. Test at least one approved class and one locked class with a real test student before release.');
+ }catch(e){log('Import paused: '+e.message+'\nRetry using the same file; matching resource IDs are safe to replace.')}finally{busy=false;$('#upload').disabled=!actor;$('#logout').disabled=false;$('#file').disabled=false}
+};
+</script></body></html>
